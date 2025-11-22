@@ -319,27 +319,197 @@ curl -X PATCH http://localhost:8000/api/tickets/1/reopen/
 }
 ```
 
-## 🎯 Design Decisions
+## 🎯 Design Decisions & Reasoning
 
 ### 1. Project Structure
-- **Single app architecture**: Given the scope, a single `tickets` app keeps the codebase simple and maintainable
-- **Separation of concerns**: Models, serializers, views, and notifications are in separate modules
-- **RESTful conventions**: Following Django REST Framework best practices
 
-### 2. API Design
+#### Single App Architecture
+**Decision**: Used a single `tickets` app instead of multiple apps.
 
-#### Endpoint Naming
-- Used plural resource names (`/tickets/` not `/ticket/`)
-- RESTful verbs mapped to HTTP methods (GET, POST, PUT, PATCH, DELETE)
-- Custom actions use descriptive names (`/close/`, `/reopen/`)
+**Why**: 
+- The domain is focused (ticket management only)
+- Avoids premature optimization and over-engineering
+- Easier to navigate for new developers
+- Can always split into multiple apps later if needed (tickets, comments, attachments)
+- Django encourages starting simple and refactoring when complexity demands it
 
-#### Status Management
-- Implemented both generic PATCH and dedicated status endpoints
-- `PATCH /tickets/{id}/` - Generic update (can change any field)
-- `PATCH /tickets/{id}/close/` - Explicit close action (more semantic)
-- `PATCH /tickets/{id}/reopen/` - Explicit reopen action
+**Alternative Considered**: Multi-app structure (tickets, notifications, api) - rejected as overkill for this scope.
 
-**Reasoning**: Dedicated endpoints provide better API semantics and make the intent clear, while still supporting generic PATCH for flexibility.
+#### File Organization
+**Decision**: Separated models, serializers, views, and notifications into distinct modules.
+
+**Why**:
+- **Single Responsibility Principle**: Each file has one clear purpose
+- **Easier testing**: Can test components in isolation
+- **Better collaboration**: Multiple developers can work on different files without conflicts
+- **Maintainability**: Changes to notification logic don't affect model definitions
+
+**Alternative Considered**: All code in views.py - rejected because it would create a 500+ line monolithic file.
+
+### 2. API Design Philosophy
+
+#### RESTful Architecture with ViewSets
+**Decision**: Used Django REST Framework's ViewSet pattern.
+
+**Why**:
+- **Convention over configuration**: Auto-generates standard CRUD endpoints
+- **Less boilerplate**: One ViewSet replaces 5+ function-based views
+- **Consistent URLs**: Automatic routing follows REST best practices
+- **Built-in features**: Pagination, filtering, ordering come free
+- **Industry standard**: Most Django APIs use this pattern
+
+**Example**: A single `TicketViewSet` provides:
+- `GET /api/tickets/` - List
+- `POST /api/tickets/` - Create
+- `GET /api/tickets/1/` - Detail
+- `PUT /api/tickets/1/` - Update
+- `DELETE /api/tickets/1/` - Delete
+
+**Alternative Considered**: Function-based views - rejected because they require more code and manual routing.
+
+#### Endpoint Naming Conventions
+**Decision**: Used plural resource names (`/tickets/` not `/ticket/`).
+
+**Why**:
+- **REST convention**: Collections are plural (tickets), items are singular by ID (/tickets/1/)
+- **Intuitive**: Reading as "collection of tickets" vs "ticket number 1"
+- **Consistency**: Matches most public APIs (GitHub, Stripe, Twitter)
+- **DRF default**: Framework encourages this pattern
+
+#### Dual Status Update Strategy
+**Decision**: Implemented BOTH generic PATCH and dedicated status endpoints.
+
+**Why**:
+```python
+# Generic approach - flexible but verbose
+PATCH /api/tickets/1/
+{"status": "closed"}
+
+# Dedicated approach - semantic and clear
+PATCH /api/tickets/1/close/
+# No body needed
+```
+
+**Benefits**:
+- **Semantic clarity**: `/close/` is self-documenting
+- **Less error-prone**: No risk of typos ("closd", "Close", etc.)
+- **Better validation**: Can add business logic (e.g., "can't close if unassigned")
+- **API evolution**: Can add parameters later (e.g., close with reason)
+- **Flexibility retained**: Generic PATCH still available for batch updates
+
+**Real-world example**: GitHub uses similar patterns (`/issues/1/close`, `/issues/1/reopen`)
+
+### 3. Model Design
+
+#### Field Choices
+**Decision**: CharField for title, TextField for description, Choice field for status.
+
+**Why**:
+
+**Title as CharField(max_length=200)**:
+- Database optimization: VARCHAR is faster than TEXT for short strings
+- Indexing: Can efficiently index for searches
+- Validation: Enforces reasonable length limits
+- UI/UX: Prevents 10,000 character titles breaking layouts
+
+**Description as TextField**:
+- Flexibility: No artificial limit on detail
+- Use case: Bug descriptions may include stack traces, steps to reproduce
+- Storage: Modern databases handle TEXT efficiently
+
+**Status as Choice Field**:
+- **Data integrity**: Only valid values allowed at database level
+- **Performance**: Can index on status for fast filtering
+- **No typos**: "open" vs "Open" vs "OPEN" all prevented
+- **UI benefits**: Django admin auto-generates dropdown
+- **Future-proof**: Easy to add new statuses (pending, in_progress, resolved)
+
+**Alternative Considered**: Boolean `is_closed` - rejected because it's not extensible (what about "pending", "in_progress"?).
+
+#### Timestamps (created_at, updated_at)
+**Decision**: Auto-managed timestamp fields.
+
+**Why**:
+- **Audit trail**: Know when tickets were created/modified
+- **Sorting**: Default to showing newest tickets first
+- **Analytics**: Calculate average resolution time
+- **Debugging**: "When did this ticket get closed?"
+- **No manual management**: Django handles automatically
+
+#### Unique Constraint on Title
+**Decision**: Enforce unique titles across all tickets.
+
+**Why**:
+- **Prevents duplicates**: Users won't create "Login not working" 10 times
+- **Better UX**: Forces users to check existing tickets
+- **Cleaner data**: Easier to search and reference
+
+**Trade-off**: Might be too strict for some use cases (disabled if titles like "Follow-up" are common).
+
+### 4. Serializer Strategy
+
+#### Multiple Serializers
+**Decision**: Different serializers for list vs detail views.
+
+**Why**:
+
+```python
+# List view - lightweight
+{
+  "id": 1,
+  "title": "Bug in login",
+  "status": "open"
+  # No description - saves bandwidth
+}
+
+# Detail view - complete
+{
+  "id": 1,
+  "title": "Bug in login",
+  "description": "Full 500 word description...",
+  "status": "open"
+}
+```
+
+**Benefits**:
+- **Performance**: Listing 100 tickets doesn't load 100 descriptions
+- **Bandwidth**: Mobile users appreciate smaller payloads
+- **Speed**: Faster JSON parsing on client
+- **UX**: List views load instantly, details load on demand
+
+**Real-world impact**: For 1000 tickets with 500 char descriptions = 500KB saved per request.
+
+#### Validation Strategy
+**Decision**: Multi-layer validation (database, model, serializer).
+
+**Why**:
+
+**Layer 1 - Database Constraints**:
+```python
+title = models.CharField(max_length=200, unique=True)
+```
+- Last line of defense
+- Prevents bad data even from Django shell or migrations
+- Database-level integrity
+
+**Layer 2 - Model Validators**:
+```python
+validators=[MinLengthValidator(3)]
+```
+- Reusable across all interfaces (API, admin, forms)
+- Consistent validation logic
+
+**Layer 3 - Serializer Validation**:
+```python
+def validate_title(self, value):
+    if len(value.strip()) < 3:
+        raise ValidationError("Title too short")
+```
+- API-specific rules
+- Custom error messages for better DX
+- Can access request context (e.g., current user)
+
+**Defense in depth**: Even if one layer fails, others catch invalid data.
 
 ### 3. Data Validation
 
@@ -356,47 +526,278 @@ curl -X PATCH http://localhost:8000/api/tickets/1/reopen/
 
 **Reasoning**: Multi-layer validation provides defense in depth and better error messages.
 
-### 4. Notification System
+### 12. Technology Choices
 
-#### Current Implementation
-- **Logging**: Structured logging with Python's logging module
-- **Console Output**: Formatted console messages for visibility
-- **Log Files**: Persistent logs in `logs/ticket_notifications.log`
+#### Django REST Framework over Flask/FastAPI
+**Decision**: Built with Django REST Framework.
 
-**Why This Approach:**
-- Simple to implement and maintain
-- No external dependencies
-- Easy to debug during development
-- Logs can be aggregated by tools like ELK, Splunk in production
+**Why**:
 
-#### Production Enhancements (Documented but not implemented)
+**DRF Advantages**:
+- **Batteries included**: Admin, ORM, migrations, auth all built-in
+- **ViewSets**: Less boilerplate than Flask routes
+- **Serializers**: Data validation + transformation in one
+- **Browsable API**: Auto-generated API documentation
+- **Ecosystem**: Thousands of packages, proven at scale
+
+**vs Flask**:
+- Flask requires more setup (SQLAlchemy, Marshmallow, Flask-RESTful)
+- More code for same functionality
+- Less convention, more decisions
+
+**vs FastAPI**:
+- FastAPI excellent for microservices, but heavier learning curve
+- Async not needed for this use case
+- DRF has more mature ecosystem
+
+**Decision Factors**:
+- **Time to market**: DRF fastest path to production API
+- **Maintainability**: Clear conventions, easy onboarding
+- **Requirements fit**: CRUD API is DRF's sweet spot
+
+#### SQLite for Development, PostgreSQL for Production
+**Decision**: SQLite in development, documented PostgreSQL migration.
+
+**Why SQLite in Dev**:
+- **Zero configuration**: No database server to install
+- **Portable**: db.sqlite3 file can be committed (for demos)
+- **Fast setup**: `migrate` and you're running
+
+**Why PostgreSQL in Production** (documented in README):
+- **Concurrency**: Handles multiple concurrent writes
+- **JSON fields**: Better JSON support for future features
+- **Full-text search**: Superior search capabilities
+- **Scalability**: Proven at massive scale
+- **ACID guarantees**: Stronger consistency
+
+**Migration path**:
 ```python
-# In notifications.py, see commented methods:
-- _send_email_notification()  # Django's send_mail
-- _send_slack_notification()  # Webhook integration
-- _trigger_webhook()           # Generic webhook
+# Change 5 lines in settings.py
+DATABASES = {
+    'default': {
+        'ENGINE': 'django.db.backends.postgresql',
+        # ... connection settings
+    }
+}
 ```
 
-**Future Improvements:**
-- Async task queue (Celery + Redis) for reliable delivery
-- Retry logic with exponential backoff
-- Multiple notification channels
-- User notification preferences
-- Rate limiting
+#### JSON API over GraphQL
+**Decision**: REST API with JSON, not GraphQL.
 
-### 5. Performance Optimizations
+**Why**:
+- **Simplicity**: CRUD operations are REST's strength
+- **Caching**: HTTP caching works out of the box
+- **Tooling**: curl, Postman, browser all work
+- **Learning curve**: Most developers know REST
 
-- **Database indexing**: Index on status for faster filtering
-- **Pagination**: Default page size of 20
-- **Different serializers**: Lightweight serializer for list view (excludes description)
-- **Query optimization**: Using `select_related`/`prefetch_related` ready
+**When to use GraphQL** (documented):
+- Complex nested relationships
+- Mobile apps needing flexible queries
+- Need to minimize requests
 
-### 6. Testing Strategy
+**For this use case**: REST is simpler and sufficient.
 
-- **Model tests**: Core business logic
-- **API tests**: All endpoints and edge cases
-- **Validation tests**: Input validation coverage
-- **Filter/search tests**: Query functionality
+### 13. Code Quality & Maintainability
+
+#### Type Hints (Future Enhancement)
+**Decision**: No type hints in initial version, but structure supports them.
+
+**Why**:
+- **Scope**: Not required for assessment
+- **Easy addition**: Can add later without refactoring
+- **Python version**: Type hints optional in Python 3.10
+
+**Production addition**:
+```python
+from typing import List, Optional
+
+def notify_ticket_created(self, ticket: Ticket) -> None:
+    ...
+
+def get_queryset(self) -> QuerySet[Ticket]:
+    ...
+```
+
+#### Docstrings & Comments
+**Decision**: Extensive docstrings explaining "why", not just "what".
+
+**Why**:
+```python
+# Bad comment - obvious
+# This creates a ticket
+ticket = Ticket.objects.create(...)
+
+# Good docstring - explains reasoning
+"""
+Create ticket and send notification.
+
+Design decision: Notification is sent after successful save
+to ensure data integrity. If save fails, we don't want to
+notify about a ticket that doesn't exist.
+"""
+```
+
+**Benefits**:
+- **Onboarding**: New developers understand design rationale
+- **Review**: Reviewers see thought process
+- **Maintenance**: Future developers know why code exists
+
+#### Import Organization
+**Decision**: Grouped imports (stdlib, third-party, local).
+
+**Why**:
+```python
+# Standard library
+from datetime import datetime
+
+# Third-party
+from rest_framework import viewsets
+
+# Local
+from .models import Ticket
+```
+
+**Benefits**:
+- **PEP 8 compliance**: Python standard
+- **Readability**: Know where each import comes from
+- **Dependency tracking**: Easily see external dependencies
+
+### 14. Trade-offs & Compromises
+
+#### Acknowledged Trade-offs
+
+**1. Unique Title Constraint**
+- ✅ **Pro**: Prevents duplicates
+- ❌ **Con**: Might be too strict (can't have two "Follow-up" tickets)
+- **Solution**: Could add `unique_together = ('title', 'created_by')` if we add users
+
+**2. No Soft Deletes**
+- ✅ **Pro**: Simpler code, true deletion
+- ❌ **Con**: Can't recover accidentally deleted tickets
+- **Solution**: Add `deleted_at` field in production for audit trail
+
+**3. Synchronous Notifications**
+- ✅ **Pro**: Simple, reliable, instant feedback
+- ❌ **Con**: Blocks request if notification takes time
+- **Solution**: Move to Celery for async in production
+
+**4. No Rate Limiting**
+- ✅ **Pro**: Easier testing, no configuration
+- ❌ **Con**: Vulnerable to API abuse
+- **Solution**: Add django-ratelimit in production
+
+**5. No API Versioning**
+- ✅ **Pro**: Simpler URLs
+- ❌ **Con**: Breaking changes affect all clients
+- **Solution**: Use `/api/v1/tickets/` when stability needed
+
+**6. No File Attachments**
+- ✅ **Pro**: Simpler model, no storage configuration
+- ❌ **Con**: Users can't attach screenshots
+- **Solution**: Add in v2 with FileField and cloud storage
+
+#### Intentional Decisions vs Shortcuts
+
+**Not Shortcuts** (Deliberate choices):
+- Logging for notifications ✅
+- SQLite for development ✅
+- No authentication for demo ✅
+- Single app structure ✅
+
+**Would Change for Production**:
+- Add authentication & authorization
+- Switch to PostgreSQL
+- Add async task queue (Celery)
+- Implement rate limiting
+- Add API versioning
+- Soft deletes with audit log
+
+### 15. Extensibility & Future Features
+
+#### How to Add Common Features
+
+**Adding Comments**:
+```python
+class Comment(models.Model):
+    ticket = models.ForeignKey(Ticket, related_name='comments')
+    text = models.TextField()
+    created_by = models.ForeignKey(User)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+# API: GET /api/tickets/1/comments/
+```
+
+**Adding Priority**:
+```python
+class Ticket(models.Model):
+    PRIORITY_CHOICES = [('low', 'Low'), ('high', 'High')]
+    priority = models.CharField(max_length=10, choices=PRIORITY_CHOICES, default='low')
+
+# Filter: GET /api/tickets/?priority=high
+```
+
+**Adding Assignments**:
+```python
+class Ticket(models.Model):
+    assigned_to = models.ForeignKey(User, null=True, blank=True)
+
+# Custom action: PATCH /api/tickets/1/assign/
+```
+
+**Adding File Attachments**:
+```python
+class Attachment(models.Model):
+    ticket = models.ForeignKey(Ticket, related_name='attachments')
+    file = models.FileField(upload_to='ticket_attachments/')
+    uploaded_by = models.ForeignKey(User)
+```
+
+**Architecture supports** these additions with minimal refactoring.
+
+## 🤔 Design Philosophy Summary
+
+### Core Principles Applied
+
+1. **YAGNI (You Aren't Gonna Need It)**
+   - Didn't build user authentication (not required)
+   - Didn't add complex workflows (not needed yet)
+   - Can add features when actually needed
+
+2. **KISS (Keep It Simple, Stupid)**
+   - Logging over complex notification infrastructure
+   - SQLite over database server setup
+   - REST over GraphQL for simple CRUD
+
+3. **DRY (Don't Repeat Yourself)**
+   - Reusable serializers
+   - ViewSet handles all CRUD with minimal code
+   - Notification service used across all operations
+
+4. **Separation of Concerns**
+   - Models: Data structure
+   - Serializers: Validation & transformation
+   - Views: HTTP handling
+   - Notifications: Event communication
+
+5. **Fail Fast with Clear Errors**
+   - Validation at multiple layers
+   - Descriptive error messages
+   - Prevent bad data from entering system
+
+6. **Production-Ready Foundation**
+   - Every shortcut documented with production solution
+   - Architecture supports scaling
+   - Tests ensure reliability
+
+### The "Why" Behind Every Choice
+
+**Every decision balances**:
+- ✅ Simplicity vs Features
+- ✅ Performance vs Development Speed  
+- ✅ Flexibility vs Constraints
+- ✅ Current Needs vs Future Growth
+
+**Goal**: Build something that works today but can grow tomorrow, without over-engineering for problems we don't have yet.
 
 ## 🧪 Testing
 
@@ -560,4 +961,5 @@ Created as a technical demonstration of Django REST Framework best practices.
 
 ## 📞 Support
 
+For questions or issues, please open an issue on GitHub.
 For questions or issues, please open an issue on GitHub.
